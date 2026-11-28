@@ -10,14 +10,15 @@
 #      - 排除泛域名/自动解析域名 (nip.io, sslip.io 等)，优先优选短的 com/net/org 域名
 #      - DNS 解析出的 IP 必须属于本机同 BGP 网段或同 /24 子网 (防 Cloudflare 等 CDN)
 #      - curl 严格验证: 必须支持 TLSv1.3、ALPN 必须接受 h2 (HTTP/2)、HTTP 状态码必须 200 (非 301/302 跳转)、证书有效
-#      - 测量 TCP/TLS 握手响应延迟，按【延迟从低到高】排序，自动选出延迟最低的最优邻居域名
+#      - 测量 VPS 端 TCP/TLS 握手响应延迟，并对前 10 个合格域名调用免费中国大陆探针 (Globalping 优先，Check-Host 备用) 复测国内可达性与延迟，按国内可达且延迟最低排序
 #   4. 一键安装/配置 Xray (VLESS + TCP + xtls-rprx-vision + Reality, 443 端口)
 #      自动生成 UUID、x25519 公私钥、ShortID，并可选开启 BBR 加速
 #   5. 输出完整节点配置信息、vless:// 分享链接 (可直接导入 v2rayNG / v2rayN / Shadowrocket) 及终端二维码
 #
 # 用法:
-#   bash reality_neighbor.sh            # 全自动扫描最优邻居域名并一键部署 Reality
-#   bash reality_neighbor.sh --scan     # 仅扫描并列出同网段/ASN 可用邻居域名及延迟排名 (不安装 Xray)
+#   bash reality_neighbor.sh            # 全自动扫描最优邻居域名(含中国大陆探针复测)并一键部署 Reality
+#   bash reality_neighbor.sh --scan     # 仅扫描并列出同网段/ASN 可用邻居域名及国内/VPS 延迟排名 (不安装 Xray)
+#   bash reality_neighbor.sh --no-cn-probe                # 跳过中国大陆探针复测，仅按 VPS 端握手延迟排序
 #   bash reality_neighbor.sh --domain <域名> [--port 443] # 指定伪装域名直接部署
 #   bash reality_neighbor.sh --uninstall [-y]             # 彻底卸载 Xray 及本脚本生成的配置与节点信息
 # ==============================================================================
@@ -45,6 +46,10 @@ CUSTOM_DOMAIN=""
 LISTEN_PORT=443
 PORT_SPECIFIED=0
 MAX_TEST_CANDIDATES=80
+ENABLE_CN_PROBE=1
+CN_PROBE_LIMIT=3
+CN_PROBE_URL="${CN_PROBE_URL:-}"
+CN_PROBE_TOKEN="${CN_PROBE_TOKEN:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,15 +78,35 @@ while [[ $# -gt 0 ]]; do
       MAX_TEST_CANDIDATES="${2:-80}"
       shift 2
       ;;
+    --no-cn-probe)
+      ENABLE_CN_PROBE=0
+      shift
+      ;;
+    --cn-probes)
+      CN_PROBE_LIMIT="${2:-3}"
+      shift 2
+      ;;
+    --cn-probe-url)
+      CN_PROBE_URL="${2:-}"
+      shift 2
+      ;;
+    --cn-probe-token)
+      CN_PROBE_TOKEN="${2:-}"
+      shift 2
+      ;;
     --help|-h)
       echo "用法: bash $0 [选项]"
       echo "选项:"
-      echo "  --scan, -s             仅查询本机 ASN 与扫描筛选同网段最优邻居域名，不部署 Xray"
-      echo "  --domain, -d <domain>  跳过扫描，直接使用指定的邻居域名部署 VLESS+Vision+Reality"
-      echo "  --port, -p <port>      指定 Xray 监听端口 (默认: 443，推荐 443)"
-      echo "  --max, -m <num>        最大并发检测候选域名数量 (默认: 80)"
-      echo "  --uninstall, -u        彻底卸载 Xray、systemd 覆盖配置、防火墙规则及节点信息文件"
-      echo "  --yes, -y              配合 --uninstall 使用，跳过交互确认直接卸载"
+      echo "  --scan, -s                  仅查询本机 ASN 与扫描筛选同网段最优邻居域名，不部署 Xray"
+      echo "  --domain, -d <domain>       跳过扫描，直接使用指定的邻居域名部署 VLESS+Vision+Reality"
+      echo "  --port, -p <port>           指定 Xray 监听端口 (默认: 443，推荐 443)"
+      echo "  --max, -m <num>             最大并发检测候选域名数量 (默认: 80)"
+      echo "  --cn-probe-url <url>        指定自建中国大陆 VPS 探针地址 (如 http://1.2.3.4:18443)，优先于免费探针"
+      echo "  --cn-probe-token <token>    自建中国大陆探针服务的鉴权密钥 (X-Probe-Token)"
+      echo "  --no-cn-probe               跳过中国大陆探针复测，仅按 VPS 端握手延迟排序"
+      echo "  --cn-probes <num>           每个候选域名使用的中国大陆探针次数/节点数 (默认: 3，建议 1-5)"
+      echo "  --uninstall, -u             彻底卸载 Xray、systemd 覆盖配置、防火墙规则及节点信息文件"
+      echo "  --yes, -y                   配合 --uninstall 使用，跳过交互确认直接卸载"
       exit 0
       ;;
     *)
@@ -139,22 +164,31 @@ install_base_deps() {
 # ------------------------------------------------------------------------------
 scan_best_neighbor_domain() {
   local result_file="$1"
-  python3 - "$MAX_TEST_CANDIDATES" "$result_file" "$SCAN_ONLY" <<'PYEOF'
+  python3 - "$MAX_TEST_CANDIDATES" "$result_file" "$SCAN_ONLY" "$ENABLE_CN_PROBE" "$CN_PROBE_LIMIT" "$CN_PROBE_URL" "$CN_PROBE_TOKEN" <<'PYEOF'
 import sys
 import re
 import json
 import time
 import socket
 import ssl
+import statistics
 import ipaddress
 import urllib.request
 import urllib.parse
+import urllib.error
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 MAX_CANDIDATES = int(sys.argv[1]) if len(sys.argv) > 1 else 80
 RESULT_FILE = sys.argv[2] if len(sys.argv) > 2 else "/tmp/reality_best_domain.json"
 SCAN_ONLY = (len(sys.argv) > 3 and sys.argv[3] == "1")
+ENABLE_CN_PROBE = (len(sys.argv) <= 4 or sys.argv[4] == "1")
+try:
+    CN_PROBE_LIMIT = max(1, min(5, int(sys.argv[5]))) if len(sys.argv) > 5 else 3
+except Exception:
+    CN_PROBE_LIMIT = 3
+CN_PROBE_URL = (sys.argv[6].strip().rstrip("/") if len(sys.argv) > 6 else "")
+CN_PROBE_TOKEN = (sys.argv[7].strip() if len(sys.argv) > 7 else "")
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -434,11 +468,348 @@ def check_candidate_domain(domain, allowed_networks, my_ip):
         "tls_info": tls_line,
         "alpn_info": alpn_line,
         "http_status": "HTTP/2 200",
-        "is_com_net": domain.endswith(".com") or domain.endswith(".net")
+        "is_com_net": domain.endswith(".com") or domain.endswith(".net"),
+        "cn_status": "skipped",
+        "cn_latency_ms": None,
+        "cn_ok": 0,
+        "cn_total": 0,
+        "cn_source": None,
+        "cn_locations": []
     }
 
+def http_json_request(url, payload=None, timeout=12, extra_headers=None):
+    """发送 JSON HTTP 请求，优先使用 urllib，遇到 SSL 证书链异常时自动回退 curl。"""
+    headers = {
+        "User-Agent": "vless-reality-neighbor/1.0",
+        "Accept": "application/json"
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    body_bytes = None
+    if payload is not None:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return resp.status, json.loads(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"raw": raw}
+    except Exception as e:
+        # 部分极简 Linux / Windows 环境的 Python 证书链可能缺失，尝试使用系统 curl 回退
+        if "CERTIFICATE_VERIFY_FAILED" in str(e):
+            cmd = ["curl", "-sS", "--connect-timeout", "6", "--max-time", str(timeout),
+                   "-H", "Accept: application/json", "-H", "User-Agent: vless-reality-neighbor/1.0",
+                   "-w", "\n%{http_code}"]
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    cmd += ["-H", f"{hk}: {hv}"]
+            if payload is not None:
+                cmd += ["-X", "POST", "-H", "Content-Type: application/json", "-d", json.dumps(payload)]
+            cmd.append(url)
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout + 2)
+                if proc.returncode == 0 and "\n" in proc.stdout:
+                    body_txt, code_txt = proc.stdout.rsplit("\n", 1)
+                    code = int(code_txt.strip()) if code_txt.strip().isdigit() else 0
+                    return code, json.loads(body_txt) if body_txt.strip() else {}
+            except Exception:
+                pass
+        return 0, None
+
+def probe_candidates_cn_self_hosted(items, probe_url, probe_token="", probe_limit=3):
+    """
+    调用用户自建的中国大陆 VPS 探针服务 (cn_probe_server.py):
+      POST <probe_url>/probe  {"domains": [...], "count": probe_limit}
+    """
+    endpoint = probe_url if probe_url.endswith("/probe") else f"{probe_url}/probe"
+    extra_headers = {"X-Probe-Token": probe_token} if probe_token else None
+    payload = {
+        "domains": [it["domain"] for it in items],
+        "count": probe_limit
+    }
+    code, data = http_json_request(endpoint, payload=payload, timeout=25, extra_headers=extra_headers)
+    if code == 401:
+        print("  \033[1;33m[WARN] 自建中国探针鉴权失败 (HTTP 401)，请检查 --cn-probe-token 是否与服务端一致。\033[0m")
+        return False
+    if code != 200 or not isinstance(data, dict) or not isinstance(data.get("results"), dict):
+        print(f"  \033[1;33m[WARN] 自建中国探针 ({endpoint}) 请求失败 (HTTP {code})，将尝试回退到免费公共探针。\033[0m")
+        return False
+
+    res_map = data["results"]
+    any_measured = False
+    for it in items:
+        r = res_map.get(it["domain"])
+        if isinstance(r, dict) and r.get("status") in ("ok", "blocked"):
+            r["source"] = "self-hosted-cn"
+            apply_cn_result(it, r)
+            any_measured = True
+        else:
+            it["cn_status"] = "unavailable"
+            it["cn_source"] = "self-hosted-cn"
+    return any_measured
+
+def probe_domain_cn_globalping(domain, probe_limit=3):
+    """
+    通过 Globalping 免费公开 API (无需 Key，250次/小时) 从中国大陆探针发起 HTTPS HEAD 探测。
+    返回 dict:
+      - status: 'ok' | 'blocked' | 'rate_limited' | 'no_probes' | 'error'
+      - latency_ms: float | None (中国大陆 TCP+TLS 握手延迟中位数)
+      - ok_count, total_count, locations, source
+    """
+    payload = {
+        "type": "http",
+        "target": domain,
+        "locations": [{"country": "CN", "limit": probe_limit}],
+        "measurementOptions": {
+            "protocol": "HTTPS",
+            "port": 443,
+            "request": {"method": "HEAD", "path": "/"}
+        }
+    }
+    code, data = http_json_request("https://api.globalping.io/v1/measurements", payload=payload, timeout=12)
+    if code == 429:
+        return {"status": "rate_limited", "source": "globalping"}
+    if code == 422:
+        return {"status": "no_probes", "source": "globalping"}
+    if code not in (200, 202) or not isinstance(data, dict) or not data.get("id"):
+        return {"status": "error", "source": "globalping"}
+
+    mid = data["id"]
+    poll_url = f"https://api.globalping.io/v1/measurements/{mid}"
+    final_data = None
+    for _ in range(13):
+        time.sleep(1.4)
+        pcode, pdata = http_json_request(poll_url, timeout=10)
+        if pcode == 200 and isinstance(pdata, dict):
+            final_data = pdata
+            if pdata.get("status") == "finished":
+                break
+        elif pcode == 429:
+            return {"status": "rate_limited", "source": "globalping"}
+
+    if not final_data or not final_data.get("results"):
+        return {"status": "error", "source": "globalping"}
+
+    latencies = []
+    locations = []
+    ok_count = 0
+    total_count = 0
+    for item in final_data.get("results", []):
+        probe = item.get("probe") or {}
+        res = item.get("result") or {}
+        total_count += 1
+        city = probe.get("city") or probe.get("country") or "CN"
+        if city not in locations:
+            locations.append(city)
+
+        r_status = res.get("status")
+        status_code = res.get("statusCode")
+        timings = res.get("timings") or {}
+        # 只要从国内成功完成了 TLS 握手并收到有效 HTTP 响应码，说明该 SNI 未在链路中被阻断
+        if r_status == "finished" and isinstance(status_code, int) and 100 <= status_code < 600:
+            ok_count += 1
+            tcp_ms = timings.get("tcp")
+            tls_ms = timings.get("tls")
+            if isinstance(tcp_ms, (int, float)) or isinstance(tls_ms, (int, float)):
+                hs_ms = (tcp_ms or 0) + (tls_ms or 0)
+            else:
+                hs_ms = timings.get("total")
+            if isinstance(hs_ms, (int, float)) and hs_ms > 0:
+                latencies.append(float(hs_ms))
+
+    if total_count == 0:
+        return {"status": "no_probes", "source": "globalping"}
+
+    if ok_count > 0:
+        med_ms = round(statistics.median(latencies), 1) if latencies else None
+        return {
+            "status": "ok",
+            "latency_ms": med_ms,
+            "ok_count": ok_count,
+            "total_count": total_count,
+            "locations": locations,
+            "source": "globalping"
+        }
+
+    return {
+        "status": "blocked",
+        "latency_ms": None,
+        "ok_count": 0,
+        "total_count": total_count,
+        "locations": locations,
+        "source": "globalping"
+    }
+
+def get_checkhost_cn_nodes():
+    """查询 Check-Host 当前在线的中国大陆 (cn) 节点列表。"""
+    code, data = http_json_request("https://check-host.net/nodes/hosts", timeout=10)
+    if code != 200 or not isinstance(data, dict):
+        return []
+    nodes = data.get("nodes") or {}
+    cn_nodes = []
+    for node_name, info in nodes.items():
+        loc = info.get("location") if isinstance(info, dict) else None
+        if isinstance(loc, list) and len(loc) > 0 and str(loc[0]).lower() == "cn":
+            cn_nodes.append(node_name)
+    return cn_nodes
+
+def probe_domain_cn_checkhost(domain, cn_nodes):
+    """通过 Check-Host 免费公开 API 使用中国大陆节点发起 HTTPS 探测。"""
+    if not cn_nodes:
+        return {"status": "no_probes", "source": "check-host"}
+
+    selected = cn_nodes[:3]
+    qs = urllib.parse.urlencode([("host", f"https://{domain}")] + [("node", n) for n in selected])
+    code, data = http_json_request(f"https://check-host.net/check-http?{qs}", timeout=10)
+    if code == 429:
+        return {"status": "rate_limited", "source": "check-host"}
+    if code != 200 or not isinstance(data, dict) or not data.get("request_id"):
+        return {"status": "error", "source": "check-host"}
+
+    rid = data["request_id"]
+    poll_url = f"https://check-host.net/check-result/{rid}"
+    final_data = None
+    for _ in range(10):
+        time.sleep(1.5)
+        pcode, pdata = http_json_request(poll_url, timeout=10)
+        if pcode == 200 and isinstance(pdata, dict):
+            final_data = pdata
+            if pdata and all(v is not None for v in pdata.values()):
+                break
+
+    if not final_data:
+        return {"status": "error", "source": "check-host"}
+
+    latencies = []
+    ok_count = 0
+    total_count = 0
+    for _, entries in final_data.items():
+        if entries is None:
+            continue
+        total_count += 1
+        if isinstance(entries, list) and entries and isinstance(entries[0], list):
+            row = entries[0]
+            success = row[0] if len(row) > 0 else 0
+            sec = row[1] if len(row) > 1 else None
+            if success == 1:
+                ok_count += 1
+                if isinstance(sec, (int, float)) and sec > 0:
+                    latencies.append(float(sec) * 1000.0)
+
+    if total_count == 0:
+        return {"status": "error", "source": "check-host"}
+
+    if ok_count > 0:
+        return {
+            "status": "ok",
+            "latency_ms": round(statistics.median(latencies), 1) if latencies else None,
+            "ok_count": ok_count,
+            "total_count": total_count,
+            "locations": selected,
+            "source": "check-host"
+        }
+
+    return {
+        "status": "blocked",
+        "latency_ms": None,
+        "ok_count": 0,
+        "total_count": total_count,
+        "locations": selected,
+        "source": "check-host"
+    }
+
+def probe_candidates_from_cn(items, probe_limit=3):
+    """
+    对前 N 个合格邻居域名执行中国大陆探针复测：
+      1. 若配置了 --cn-probe-url，优先调用用户自建中国大陆 VPS 探针 (cn_probe_server.py)
+      2. 否则 (或自建探针不可达时)，并发调用 Globalping 中国大陆免费探针 (CN)
+      3. 若 Globalping 限流或无可用 CN 探针，自动回退 Check-Host 中国大陆节点
+      4. 若均不可用则自动降级，返回 (used_source, any_measured)
+    """
+    if not items:
+        return None, False
+
+    # 1. 优先使用自建中国大陆 VPS 探针
+    if CN_PROBE_URL:
+        if probe_candidates_cn_self_hosted(items, CN_PROBE_URL, CN_PROBE_TOKEN, probe_limit=probe_limit):
+            return f"self-hosted-cn ({CN_PROBE_URL})", True
+
+    # 2. 先用第 1 个域名探测 Globalping 是否可用，避免限流/无探针时白白并发发 10 个请求
+    first_res = probe_domain_cn_globalping(items[0]["domain"], probe_limit=probe_limit)
+    if first_res.get("status") in ("ok", "blocked"):
+        apply_cn_result(items[0], first_res)
+        if len(items) > 1:
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                future_map = {
+                    executor.submit(probe_domain_cn_globalping, it["domain"], probe_limit): it
+                    for it in items[1:]
+                }
+                for fut in as_completed(future_map):
+                    it = future_map[fut]
+                    try:
+                        r = fut.result()
+                    except Exception:
+                        r = {"status": "error", "source": "globalping"}
+                    apply_cn_result(it, r)
+        return "globalping", True
+
+    # 回退 Check-Host 中国大陆节点
+    cn_nodes = get_checkhost_cn_nodes()
+    if cn_nodes:
+        any_ok = False
+        for it in items:
+            r = probe_domain_cn_checkhost(it["domain"], cn_nodes)
+            if r.get("status") in ("ok", "blocked"):
+                any_ok = True
+                apply_cn_result(it, r)
+            elif r.get("status") == "rate_limited":
+                it["cn_status"] = "unavailable"
+                break
+            else:
+                it["cn_status"] = "unavailable"
+            time.sleep(0.5)
+        if any_ok:
+            return "check-host", True
+
+    for it in items:
+        it["cn_status"] = "unavailable"
+    return None, False
+
+def apply_cn_result(item, res):
+    st = res.get("status")
+    if st in ("ok", "blocked"):
+        item["cn_status"] = st
+        item["cn_latency_ms"] = res.get("latency_ms")
+        item["cn_ok"] = res.get("ok_count", 0)
+        item["cn_total"] = res.get("total_count", 0)
+        item["cn_source"] = res.get("source")
+        item["cn_locations"] = res.get("locations", [])
+    else:
+        item["cn_status"] = "unavailable"
+        item["cn_source"] = res.get("source")
+
+def format_cn_cell(item):
+    st = item.get("cn_status")
+    if st == "ok":
+        lat = item.get("cn_latency_ms")
+        lat_str = f"{lat} ms" if lat is not None else "可达"
+        return f"{lat_str} ({item.get('cn_ok', 0)}/{item.get('cn_total', 0)})"
+    if st == "blocked":
+        return f"不可达 (0/{item.get('cn_total', 0)})"
+    if st == "skipped":
+        return "已跳过"
+    return "探针不可用"
+
 def main():
-    print("\033[0;36m[1/4] 正在查询当前 Linux 主机的公网 IP 与所属 ASN / BGP 号段...\033[0m")
+    total_steps = 5 if ENABLE_CN_PROBE else 4
+    print(f"\033[0;36m[1/{total_steps}] 正在查询当前 Linux 主机的公网 IP 与所属 ASN / BGP 号段...\033[0m")
     my_ip = get_public_ipv4()
     asns, asn_descs, prefixes = get_asn_and_prefixes(my_ip)
 
@@ -447,7 +818,7 @@ def main():
     print(f"  ├─ 所属 ASN     : \033[1;32m{asn_str}\033[0m")
     print(f"  └─ 关联 BGP 号段: \033[1;33m{', '.join(prefixes)}\033[0m")
 
-    print("\n\033[0;36m[2/4] 正在从 bgp.he.net (Certs 证书透明度数据库) 检索同网段邻居域名...\033[0m")
+    print(f"\n\033[0;36m[2/{total_steps}] 正在从 bgp.he.net (Certs 证书透明度数据库) 检索同网段邻居域名...\033[0m")
     domain_map = fetch_neighbor_domains_from_bgphe(prefixes)
     all_raw_domains = list(domain_map.keys())
     print(f"  ├─ 共检索到原始邻居证书域名: \033[1m{len(all_raw_domains)}\033[0m 个")
@@ -470,7 +841,7 @@ def main():
         except Exception:
             pass
 
-    print(f"\n\033[0;36m[3/4] 正在并发校验候选域名 (TLSv1.3 + ALPN h2 + HTTP/2 200 + 同网段非CDN + 握手延迟测速)...\033[0m")
+    print(f"\n\033[0;36m[3/{total_steps}] 正在并发校验候选域名 (TLSv1.3 + ALPN h2 + HTTP/2 200 + 同网段非CDN + VPS握手测速)...\033[0m")
     valid_results = []
     with ThreadPoolExecutor(max_workers=16) as executor:
         future_to_dom = {
@@ -486,7 +857,7 @@ def main():
                 valid_results.append(res)
                 print(
                     f"  \033[0;32m✓ [合格]\033[0m {res['domain']:<32} "
-                    f"IP: {res['ip']:<15} TLS握手延迟: \033[1;32m{res['latency_ms']} ms\033[0m "
+                    f"IP: {res['ip']:<15} VPS握手延迟: \033[1;32m{res['latency_ms']} ms\033[0m "
                     f"({res['http_status']}, h2, TLSv1.3)"
                 )
 
@@ -494,32 +865,100 @@ def main():
         print("\033[0;31m[!] 未能在当前网段筛选出同时满足 TLSv1.3 + H2 + HTTP 200 + 未套 CDN 的域名。\033[0m")
         sys.exit(3)
 
-    # 按延迟从低到高排序 (满足用户“另外还要延迟最低的那个”要求)
+    # 先按 VPS 端握手延迟排序，取前 10 个做中国大陆免费探针复测
     valid_results.sort(key=lambda x: (x["latency_ms"], 0 if x["is_com_net"] else 1, len(x["domain"])))
+
+    cn_probe_used = False
+    cn_source = None
+    if ENABLE_CN_PROBE:
+        cn_targets = valid_results[:10]
+        probe_hint = f"自建中国探针 {CN_PROBE_URL}" if CN_PROBE_URL else "Globalping 免费中国大陆探针优先"
+        print(f"\n\033[0;36m[4/{total_steps}] 正在调用中国大陆探针复测前 {len(cn_targets)} 个候选域名的国内可达性与延迟 ({probe_hint})...\033[0m")
+        cn_source, cn_probe_used = probe_candidates_from_cn(cn_targets, probe_limit=CN_PROBE_LIMIT)
+        if cn_probe_used:
+            print(f"  ├─ 探针来源: \033[1;32m{cn_source}\033[0m (中国大陆节点)")
+            for item in cn_targets:
+                cn_txt = format_cn_cell(item)
+                if item["cn_status"] == "ok":
+                    print(f"  \033[0;32m✓ [国内可达]\033[0m {item['domain']:<32} 国内握手: \033[1;32m{cn_txt:<18}\033[0m VPS握手: {item['latency_ms']} ms")
+                elif item["cn_status"] == "blocked":
+                    print(f"  \033[0;31m✗ [国内超时]\033[0m {item['domain']:<32} 国内状态: \033[1;31m{cn_txt:<18}\033[0m VPS握手: {item['latency_ms']} ms (疑似被阻断)")
+                else:
+                    print(f"  \033[1;33m? [未测得]\033[0m   {item['domain']:<32} 国内状态: {cn_txt:<18} VPS握手: {item['latency_ms']} ms")
+
+            # 综合排序：中国大陆可达优先 -> 国内握手延迟从低到高 -> VPS 握手延迟从低到高 -> 国内全不可达沉底
+            def final_sort_key(x):
+                st = x.get("cn_status")
+                if st == "ok":
+                    tier = 0
+                    cn_lat = x["cn_latency_ms"] if x["cn_latency_ms"] is not None else 99999.0
+                    # 优先全通/高可达率，再看国内延迟
+                    fail_ratio = 1.0 - (x["cn_ok"] / max(1, x["cn_total"]))
+                    return (tier, round(fail_ratio, 2), cn_lat, x["latency_ms"], 0 if x["is_com_net"] else 1, len(x["domain"]))
+                elif st in ("skipped", "unavailable"):
+                    tier = 1
+                    return (tier, 0.0, 99999.0, x["latency_ms"], 0 if x["is_com_net"] else 1, len(x["domain"]))
+                else:  # blocked
+                    tier = 2
+                    return (tier, 1.0, 99999.0, x["latency_ms"], 0 if x["is_com_net"] else 1, len(x["domain"]))
+
+            valid_results.sort(key=final_sort_key)
+        else:
+            print("  \033[1;33m[WARN] 免费中国大陆探针当前暂无可用节点或已达频率限制，已自动降级按 VPS 握手延迟排序。\033[0m")
+
     best = valid_results[0]
 
-    print(f"\n\033[0;36m[4/4] 筛选完成！共找到 {len(valid_results)} 个完全符合规范的邻居域名 (按延迟从低到高 Top 10)：\033[0m")
-    print("  " + "-" * 86)
-    print(f"  {'排名':<4} {'域名 (SNI / Target)':<32} {'解析 IP (同网段)':<16} {'TLS握手延迟':<12} {'协议验证'}")
-    print("  " + "-" * 86)
-    for idx, item in enumerate(valid_results[:10], 1):
-        star = "★ 最优" if idx == 1 else f"#{idx}"
-        color = "\033[1;32m" if idx == 1 else ""
-        endc = "\033[0m" if idx == 1 else ""
-        print(
-            f"  {color}{star:<6} {item['domain']:<32} {item['ip']:<16} "
-            f"{str(item['latency_ms']) + ' ms':<12} TLSv1.3 | ALPN: h2 | HTTP/2 200{endc}"
-        )
-    print("  " + "-" * 86)
+    sort_desc = "按中国大陆可达性与延迟优选 Top 10" if cn_probe_used else "按 VPS 握手延迟从低到高 Top 10"
+    print(f"\n\033[0;36m[{total_steps}/{total_steps}] 筛选完成！共找到 {len(valid_results)} 个完全符合规范的邻居域名 ({sort_desc})：\033[0m")
+    if cn_probe_used:
+        print("  " + "-" * 106)
+        print(f"  {'排名':<4} {'域名 (SNI / Target)':<30} {'解析 IP (同网段)':<16} {'中国大陆延迟(可达)':<20} {'VPS延迟':<10} {'协议验证'}")
+        print("  " + "-" * 106)
+        for idx, item in enumerate(valid_results[:10], 1):
+            star = "★ 最优" if idx == 1 else f"#{idx}"
+            if item.get("cn_status") == "blocked":
+                color = "\033[0;31m"
+                endc = "\033[0m"
+            elif idx == 1:
+                color = "\033[1;32m"
+                endc = "\033[0m"
+            else:
+                color = ""
+                endc = ""
+            cn_cell = format_cn_cell(item)
+            print(
+                f"  {color}{star:<6} {item['domain']:<30} {item['ip']:<16} "
+                f"{cn_cell:<20} {str(item['latency_ms']) + ' ms':<10} TLSv1.3 | h2 | 200{endc}"
+            )
+        print("  " + "-" * 106)
+        if best.get("cn_status") == "blocked":
+            print("  \033[1;33m[提示] 当前所有候选域名在中国大陆探针中均超时，可能是 VPS 所在网段或探针线路波动，部署后请实测连通性。\033[0m")
+    else:
+        print("  " + "-" * 86)
+        print(f"  {'排名':<4} {'域名 (SNI / Target)':<32} {'解析 IP (同网段)':<16} {'VPS握手延迟':<12} {'协议验证'}")
+        print("  " + "-" * 86)
+        for idx, item in enumerate(valid_results[:10], 1):
+            star = "★ 最优" if idx == 1 else f"#{idx}"
+            color = "\033[1;32m" if idx == 1 else ""
+            endc = "\033[0m" if idx == 1 else ""
+            print(
+                f"  {color}{star:<6} {item['domain']:<32} {item['ip']:<16} "
+                f"{str(item['latency_ms']) + ' ms':<12} TLSv1.3 | ALPN: h2 | HTTP/2 200{endc}"
+            )
+        print("  " + "-" * 86)
 
-    # 交互式选择要部署的伪装域名 (仅非 --scan 模式；无 TTY / 非法输入时回退到延迟最低的最优域名)
+    # 交互式选择要部署的伪装域名 (仅非 --scan 模式；无 TTY / 非法输入时回退到排名第 1 的最优域名)
     selected_idx = 0
     if not SCAN_ONLY:
         show_n = min(len(valid_results), 10)
         print("")
-        print("  请选择要使用的伪装域名 (直接回车 = 默认选 1，即延迟最低):")
+        default_hint = "国内可达且延迟最低" if cn_probe_used else "VPS 延迟最低"
+        print(f"  请选择要使用的伪装域名 (直接回车 = 默认选 1，即{default_hint}):")
         for idx, item in enumerate(valid_results[:show_n], 1):
-            print(f"    [{idx}] {item['domain']:<32} {item['ip']:<15} {item['latency_ms']} ms")
+            if cn_probe_used:
+                print(f"    [{idx}] {item['domain']:<30} {item['ip']:<15} 国内: {format_cn_cell(item):<18} VPS: {item['latency_ms']} ms")
+            else:
+                print(f"    [{idx}] {item['domain']:<32} {item['ip']:<15} {item['latency_ms']} ms")
         while True:
             try:
                 raw = input_prompt(f"  请输入序号 [1-{show_n}]，默认 1: ")
@@ -541,6 +980,8 @@ def main():
         "asns": asns,
         "asn_descs": asn_descs,
         "prefixes": prefixes,
+        "cn_probe_used": cn_probe_used,
+        "cn_source": cn_source,
         "best": best,
         "all_valid": valid_results
     }
@@ -930,15 +1371,16 @@ main() {
   # 执行全自动 ASN 查询 + 邻居域名获取 + 合规筛选 + 最低延迟排序
   scan_best_neighbor_domain "$scan_json"
 
-  local best_domain best_ip best_latency my_ip first_asn
+  local best_domain best_ip best_latency best_cn_info my_ip first_asn
   best_domain="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["domain"])' "$scan_json")"
   best_ip="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["ip"])' "$scan_json")"
   best_latency="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["latency_ms"])' "$scan_json")"
+  best_cn_info="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b=d["best"]; print(f", 国内延迟: {b[\"cn_latency_ms\"]} ms ({b[\"cn_ok\"]}/{b[\"cn_total\"]})" if b.get("cn_status")=="ok" and b.get("cn_latency_ms") is not None else (", 国内不可达" if b.get("cn_status")=="blocked" else ""))' "$scan_json")"
   my_ip="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["my_ip"])' "$scan_json")"
   first_asn="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("AS"+d["asns"][0] if d["asns"] else "ASN")' "$scan_json")"
 
   echo ""
-  log_ok "已自动选出延迟最低且符合全部规范的同网段邻居域名: ${BOLD}${GREEN}${best_domain}${NC} (IP: ${best_ip}, 握手延迟: ${best_latency} ms)"
+  log_ok "已选定同网段邻居域名: ${BOLD}${GREEN}${best_domain}${NC} (IP: ${best_ip}${best_cn_info}, VPS握手延迟: ${best_latency} ms)"
 
   # 展示文章同款 curl 命令的逐行验证输出，供用户直观核对
   echo ""
