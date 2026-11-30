@@ -1344,7 +1344,7 @@ main() {
   install_base_deps
 
   local scan_json="/tmp/reality_best_domain_$$.json"
-  trap 'rm -f "$scan_json"' EXIT
+  trap 'rm -f "${scan_json:-}"' EXIT
 
   if [[ -n "$CUSTOM_DOMAIN" ]]; then
     log_info "已手动指定伪装域名: ${CUSTOM_DOMAIN}，正在用文章同款 curl 命令校验其合规性..."
@@ -1375,7 +1375,7 @@ main() {
   best_domain="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["domain"])' "$scan_json")"
   best_ip="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["ip"])' "$scan_json")"
   best_latency="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["best"]["latency_ms"])' "$scan_json")"
-  best_cn_info="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b=d["best"]; print(f", 国内延迟: {b[\"cn_latency_ms\"]} ms ({b[\"cn_ok\"]}/{b[\"cn_total\"]})" if b.get("cn_status")=="ok" and b.get("cn_latency_ms") is not None else (", 国内不可达" if b.get("cn_status")=="blocked" else ""))' "$scan_json")"
+  best_cn_info="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); b=d["best"]; print(", 国内延迟: %s ms (%s/%s)" % (b["cn_latency_ms"], b["cn_ok"], b["cn_total"]) if b.get("cn_status")=="ok" and b.get("cn_latency_ms") is not None else (", 国内不可达" if b.get("cn_status")=="blocked" else ""))' "$scan_json")"
   my_ip="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["my_ip"])' "$scan_json")"
   first_asn="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("AS"+d["asns"][0] if d["asns"] else "ASN")' "$scan_json")"
 
